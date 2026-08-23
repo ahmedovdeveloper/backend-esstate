@@ -1,136 +1,426 @@
-import uuid
-import datetime
-import json
+from fastapi import APIRouter, HTTPException, Depends, status
+from fastapi.security import HTTPBearer
+from starlette.requests import Request
+from pydantic import BaseModel, EmailStr, validator
+from datetime import datetime, timedelta
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, status
+import jwt
+import uuid
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError, VerificationError
 from sqlalchemy.orm import Session
-from passlib.context import CryptContext
+from ..models import User  # Импортируем существующую модель User
+from ..database import get_db  # Импортируем функцию для получения сессии БД
 
-from ..database import get_db
-from ..models import User as UserModel
-from ..schemas import UserCreate, UserLogin, UserResponse, AuthResponse
+# ============= CONFIGURATION =============
+SECRET_KEY = "your-secret-key-change-this-in-production"  # Измени на безопасный ключ!
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = 30
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-router = APIRouter(prefix="/api/auth", tags=["Authentication"])
+pwd_context = PasswordHasher()
+security = HTTPBearer(auto_error=False)
+router = APIRouter(prefix="/api/auth", tags=["auth"])
 
-def get_password_hash(password: str) -> str:
-    return pwd_context.hash(password)
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    if not hashed_password:
-        return True
-    try:
-        return pwd_context.verify(plain_password, hashed_password)
-    except Exception:
-        return plain_password == hashed_password
+# ============= PYDANTIC MODELS =============
+class UserCreate(BaseModel):
+    """Модель для регистрации"""
+    username: str
+    email: EmailStr
+    password: str
+    name: str
+    phone: Optional[str] = "+998 90 000-00-00"
+    agency_name: Optional[str] = None
 
-def user_to_dict(user: UserModel) -> dict:
-    saved = []
-    try:
-        saved = json.loads(user.saved_property_ids) if user.saved_property_ids else []
-    except Exception:
-        saved = []
+    @validator('password')
+    def password_strong(cls, v):
+        if len(v) < 8:
+            raise ValueError('Пароль должен быть не менее 8 символов')
+        return v
+    
+    @validator('username')
+    def username_valid(cls, v):
+        if len(v) < 3:
+            raise ValueError('Имя пользователя должно быть не менее 3 символов')
+        if not v.isalnum():
+            raise ValueError('Имя пользователя может содержать только буквы и цифры')
+        return v
 
+
+class UserLogin(BaseModel):
+    """Модель для входа"""
+    email: EmailStr
+    password: str
+
+
+class UserResponse(BaseModel):
+    """Модель ответа пользователя"""
+    id: str
+    username: str
+    email: str
+    name: str
+    phone: str
+    role: str
+    agency_name: Optional[str] = None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class TokenResponse(BaseModel):
+    """Модель ответа с токеном"""
+    access_token: str
+    token_type: str
+    user: UserResponse
+
+
+class TokenData(BaseModel):
+    """Данные из JWT токена"""
+    email: str
+
+
+# ============= UTILITY FUNCTIONS =============
+def user_to_dict(user) -> dict:
+    """
+    Конвертирует объект User в словарь
+    
+    Args:
+        user: Объект User из БД
+        
+    Returns:
+        Словарь с данными пользователя
+    """
+    if not user:
+        return None
+    
     return {
         "id": user.id,
         "username": user.username,
-        "name": user.name,
         "email": user.email,
+        "name": user.name,
         "phone": user.phone,
         "role": user.role,
-        "avatar": user.avatar,
-        "agencyName": user.agency_name,
-        "createdAt": user.created_at.isoformat() if user.created_at else datetime.datetime.utcnow().isoformat(),
-        "savedPropertyIds": saved
+        "agency_name": user.agency_name,
+        "created_at": user.created_at
     }
 
-@router.post("/login", response_model=AuthResponse, summary="User & Admin Login")
-def login(creds: UserLogin, db: Session = Depends(get_db)):
-    clean_user = creds.username.strip().lower()
-    clean_pass = creds.password.strip()
 
-    # Special Admin bootstrap
-    if clean_user == "admin" and clean_pass == "admin":
-        admin_user = db.query(UserModel).filter(UserModel.username == "admin").first()
-        if not admin_user:
-            admin_user = UserModel(
-                id="user-admin",
-                username="admin",
-                name="Главный Администратор",
-                email="admin@uzestate.uz",
-                phone="+998 71 200-00-00",
-                role="admin",
-                avatar="https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80",
-                created_at=datetime.datetime.utcnow()
+# ============= PASSWORD HASHING =============
+def get_password_hash(password: str) -> str:
+    """
+    Хеширует пароль с использованием Argon2
+    
+    Args:
+        password: Открытый пароль
+        
+    Returns:
+        Хешированный пароль
+    """
+    return pwd_context.hash(password.strip())
+
+
+def verify_password(plain_password: str, hashed_password: str) -> bool:
+    """
+    Проверяет пароль
+    
+    Args:
+        plain_password: Открытый пароль от пользователя
+        hashed_password: Хешированный пароль из БД
+        
+    Returns:
+        True если пароль верный, False иначе
+    """
+    try:
+        pwd_context.verify(hashed_password, plain_password.strip())
+        return True
+    except VerifyMismatchError:
+        return False
+    except VerificationError:
+        return False
+
+
+# ============= JWT TOKENS =============
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    """
+    Создает JWT токен
+    
+    Args:
+        data: Данные для кодирования
+        expires_delta: Время жизни токена
+        
+    Returns:
+        JWT токен
+    """
+    to_encode = data.copy()
+    
+    if expires_delta:
+        expire = datetime.utcnow() + expires_delta
+    else:
+        expire = datetime.utcnow() + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    
+    to_encode.update({"exp": expire})
+    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return encoded_jwt
+
+
+def verify_token(token: str) -> str:
+    """
+    Проверяет JWT токен
+    
+    Args:
+        token: JWT токен
+        
+    Returns:
+        Email пользователя из токена
+        
+    Raises:
+        HTTPException: Если токен невалидный
+    """
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        email: str = payload.get("sub")
+        
+        if email is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Невалидный токен"
             )
-            db.add(admin_user)
-            db.commit()
-            db.refresh(admin_user)
-
-        return AuthResponse(
-            success=True,
-            user=user_to_dict(admin_user),
-            token="token-admin-session"
-        )
-
-    user = db.query(UserModel).filter(UserModel.username.ilike(clean_user)).first()
-    if not user or not verify_password(clean_pass, user.hashed_password or ""):
+        
+        token_data = TokenData(email=email)
+        return token_data.email
+        
+    except jwt.ExpiredSignatureError:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Неверный логин или пароль"
+            detail="Токен истек"
+        )
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Невалидный токен"
         )
 
-    return AuthResponse(
-        success=True,
-        user=user_to_dict(user),
-        token=f"token-{user.id}"
-    )
 
-@router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED, summary="Register a new user")
+# ============= DEPENDENCIES =============
+def get_token_from_request(request: Request) -> str:
+    """
+    Извлекает токен из заголовка Authorization
+    
+    Args:
+        request: HTTP запрос
+        
+    Returns:
+        JWT токен
+        
+    Raises:
+        HTTPException: Если токен отсутствует
+    """
+    auth_header = request.headers.get("Authorization")
+    
+    if not auth_header:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Отсутствует Authorization заголовок"
+        )
+    
+    try:
+        scheme, token = auth_header.split()
+        if scheme.lower() != "bearer":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Неверная схема аутентификации"
+            )
+        return token
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Неверный формат Authorization заголовка"
+        )
+
+
+async def get_current_user(request: Request, db: Session = Depends(get_db)):
+    """
+    Получает текущего пользователя из токена
+    
+    Args:
+        request: HTTP запрос
+        db: Сессия БД
+        
+    Returns:
+        Пользователь из БД
+    """
+    token = get_token_from_request(request)
+    email = verify_token(token)
+    
+    # Получаем пользователя из БД по email
+    user = db.query(User).filter(User.email == email).first()
+    
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Пользователь не найден"
+        )
+    
+    return user
+
+
+# ============= ROUTES =============
+@router.post("/register", response_model=TokenResponse)
 def register(user_in: UserCreate, db: Session = Depends(get_db)):
-    clean_user = user_in.username.strip().lower()
-    existing = db.query(UserModel).filter(UserModel.username.ilike(clean_user)).first()
-    if existing:
+    """
+    Регистрация нового пользователя
+    """
+    # Проверяем, существует ли пользователь с таким email
+    existing_email = db.query(User).filter(User.email == user_in.email).first()
+    if existing_email:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Пользователь с таким логином уже зарегистрирован"
+            detail="Пользователь с таким email уже зарегистрирован"
         )
-
-    new_user = UserModel(
-        id=f"user-{uuid.uuid4().hex[:8]}",
-        username=clean_user,
-        name=user_in.name.strip(),
-        email=user_in.email.strip().lower(),
-        phone=user_in.phone.strip(),
-        hashed_password=get_password_hash(user_in.password.strip()),
-        role=user_in.role if user_in.role in ["owner", "seeker", "admin"] else "seeker",
-        agency_name=user_in.agencyName,
-        avatar=user_in.avatar or "https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=300&q=80",
-        created_at=datetime.datetime.utcnow(),
-        saved_property_ids="[]"
+    
+    # Проверяем, существует ли пользователь с таким username
+    existing_username = db.query(User).filter(User.username == user_in.username).first()
+    if existing_username:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Имя пользователя уже занято"
+        )
+    
+    # Создаем нового пользователя
+    db_user = User(
+        id=str(uuid.uuid4()),
+        username=user_in.username,
+        email=user_in.email,
+        name=user_in.name,
+        phone=user_in.phone,
+        agency_name=user_in.agency_name,
+        hashed_password=get_password_hash(user_in.password),
+        role="seeker"  # По умолчанию новый пользователь - seeker
     )
-
-    db.add(new_user)
+    
+    db.add(db_user)
     db.commit()
-    db.refresh(new_user)
+    db.refresh(db_user)
+    
+    # Создаем токен
+    access_token = create_access_token(data={"sub": db_user.email})
+    
+    user_response = UserResponse(
+        id=db_user.id,
+        username=db_user.username,
+        email=db_user.email,
+        name=db_user.name,
+        phone=db_user.phone,
+        role=db_user.role,
+        agency_name=db_user.agency_name,
+        created_at=db_user.created_at
+    )
+    
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": user_response
+    }
 
-    return AuthResponse(
-        success=True,
-        user=user_to_dict(new_user),
-        token=f"token-{new_user.id}"
+
+@router.post("/login", response_model=TokenResponse)
+def login(user_in: UserLogin, db: Session = Depends(get_db)):
+    """
+    Вход пользователя
+    """
+    # Ищем пользователя по email
+    db_user = db.query(User).filter(User.email == user_in.email).first()
+    
+    if not db_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Неверный email или пароль"
+        )
+    
+    # Проверяем пароль
+    if not verify_password(user_in.password, db_user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Неверный email или пароль"
+        )
+    
+    # Создаем токен
+    access_token = create_access_token(data={"sub": db_user.email})
+    
+    user_response = UserResponse(
+        id=db_user.id,
+        username=db_user.username,
+        email=db_user.email,
+        name=db_user.name,
+        phone=db_user.phone,
+        role=db_user.role,
+        agency_name=db_user.agency_name,
+        created_at=db_user.created_at
+    )
+    
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": user_response
+    }
+
+
+@router.get("/me", response_model=UserResponse)
+async def get_me(current_user: User = Depends(get_current_user)):
+    """
+    Получает информацию о текущем пользователе
+    """
+    return UserResponse(
+        id=current_user.id,
+        username=current_user.username,
+        email=current_user.email,
+        name=current_user.name,
+        phone=current_user.phone,
+        role=current_user.role,
+        agency_name=current_user.agency_name,
+        created_at=current_user.created_at
     )
 
-@router.get("/me", summary="Get current user profile")
-def get_current_user(token: str, db: Session = Depends(get_db)):
-    if not token.startswith("token-"):
-        raise HTTPException(status_code=401, detail="Неверный токен")
 
-    user_id = token.replace("token-", "")
-    if user_id == "admin-session":
-        user_id = "user-admin"
+@router.post("/refresh-token", response_model=TokenResponse)
+def refresh_token(request: Request, db: Session = Depends(get_db)):
+    """
+    Обновляет JWT токен
+    """
+    token = get_token_from_request(request)
+    email = verify_token(token)
+    db_user = db.query(User).filter(User.email == email).first()
+    
+    if not db_user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Пользователь не найден"
+        )
+    
+    access_token = create_access_token(data={"sub": db_user.email})
+    
+    user_response = UserResponse(
+        id=db_user.id,
+        username=db_user.username,
+        email=db_user.email,
+        name=db_user.name,
+        phone=db_user.phone,
+        role=db_user.role,
+        agency_name=db_user.agency_name,
+        created_at=db_user.created_at
+    )
+    
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": user_response
+    }
 
-    user = db.query(UserModel).filter(UserModel.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="Пользователь не найден")
 
-    return {"success": True, "user": user_to_dict(user)}
+@router.post("/logout")
+async def logout(current_user: User = Depends(get_current_user)):
+    """
+    Выход пользователя (клиент должен удалить токен)
+    """
+    return {"message": f"Пользователь {current_user.username} успешно вышел из системы"}

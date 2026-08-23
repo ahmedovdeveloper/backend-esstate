@@ -14,7 +14,6 @@ class User(Base):
     phone = Column(String(64), default="+998 90 000-00-00")
     hashed_password = Column(String(256), nullable=True)
     role = Column(String(32), default="seeker")  # admin, owner, seeker
-    avatar = Column(String(512), default="https://images.unsplash.com/photo-1534528741775-53994a69daeb?auto=format&fit=crop&w=300&q=80")
     agency_name = Column(String(128), nullable=True)
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
     saved_property_ids = Column(Text, default="[]")  # JSON string of IDs
